@@ -18,7 +18,8 @@
 // The scan runs on raw bytes: comma (0x2C), double-quote (0x22) and LF
 // (0x0A) are ASCII, and every byte of a multi-byte UTF-8 sequence is
 // >= 0x80, so no other character can alias one of them. No decoding, no
-// splitlines surprises, one pass over the file.
+// splitlines surprises, one pass over the file, answers flushed in
+// chunks so a 500,000-line file never builds one giant string by +=.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -27,37 +28,41 @@ const COMMA = 0x2c;
 const QUOTE = 0x22;
 const LF = 0x0a;
 
-function countFieldsPerLine(buf) {
-  const out = [];
+function countFields(buf) {
+  const chunks = [];
+  let chunk = '';
   let fields = 1; // current line's field count so far
   let inQuotes = false;
-  let lineHasBytes = false; // any byte seen since the last LF
-  for (let i = 0; i < buf.length; i++) {
+  let lastLf = -1; // index of the most recent LF; -1 before the first
+  const n = buf.length;
+  for (let i = 0; i < n; i++) {
     const b = buf[i];
-    if (b === LF) {
-      out.push(fields);
-      fields = 1;
-      inQuotes = false;
-      lineHasBytes = false;
+    if (b === COMMA) {
+      if (!inQuotes) fields++;
     } else if (b === QUOTE) {
-      lineHasBytes = true;
       if (inQuotes && buf[i + 1] === QUOTE) {
         i++; // doubled quote inside quotes: one literal quote, flag stays on
       } else {
         inQuotes = !inQuotes;
       }
-    } else if (b === COMMA) {
-      lineHasBytes = true;
-      if (!inQuotes) fields++;
-    } else {
-      lineHasBytes = true;
+    } else if (b === LF) {
+      chunk += fields + '\n';
+      if (chunk.length >= 65536) {
+        chunks.push(chunk);
+        chunk = '';
+      }
+      fields = 1;
+      inQuotes = false;
+      lastLf = i;
     }
+    // every other byte is an ordinary character and changes nothing
   }
-  // Defensive: the contract says every line ends with an LF, so a final
-  // line without one should not occur; if it does, still answer for it.
-  // An empty file has no lines and produces no output.
-  if (lineHasBytes) out.push(fields);
-  return out;
+  // Defensive: the contract says every line ends with an LF, so bytes
+  // after the last LF should not occur; if they do, still answer for
+  // that final line. An empty file has no lines and no output.
+  if (lastLf < n - 1) chunk += fields + '\n';
+  chunks.push(chunk);
+  return chunks.join('');
 }
 
 function main() {
@@ -65,9 +70,8 @@ function main() {
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
   const name = readdirSync(inputDir).find((n) => n.endsWith('.in'));
   if (!name) throw new Error('no .in file in input directory');
-  const counts = countFieldsPerLine(readFileSync(join(inputDir, name)));
+  const text = countFields(readFileSync(join(inputDir, name)));
   mkdirSync(outputDir, { recursive: true });
-  const text = counts.length === 0 ? '' : counts.join('\n') + '\n';
   writeFileSync(join(outputDir, name.slice(0, -3) + '.out'), text);
 }
 
